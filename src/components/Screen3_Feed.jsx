@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ArticleModal from './ArticleModal';
 import { useFetchArticles, useSummaries } from '../hooks/userArticles';
 
@@ -7,48 +7,77 @@ export default function Screen3Feed() {
   const { getSummaryFromCache, generate } = useSummaries();
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
   const [pullDistance, setPullDistance] = useState(0);
   const [pending, setPending] = useState({});
   const containerRef = useRef(null);
   const startYRef = useRef(0);
+  const refreshingRef = useRef(false);
   const pageSize = 4;
 
-  if (!articles) {
-    return (
-      <div className="min-h-screen bg-linear-to-br from-indigo-500 to-purple-600 px-4 py-5 flex items-center justify-center">
-        <div className="flex flex-col items-center gap-5 text-white">
-          <div className="w-12 h-12 border-4 border-white/30 border-t-white rounded-full animate-spin" />
-          <p className="text-base">Loading feed...</p>
-        </div>
-      </div>
-    );
-  }
+  // Memoize paged articles to prevent recreation on every render
+  const paged = useMemo(() => {
+    if (!articles) return [];
+    return articles.slice(page * pageSize, (page + 1) * pageSize);
+  }, [articles, page, pageSize]);
 
-  const paged = articles.slice(page * pageSize, (page + 1) * pageSize);
-  const totalPages = Math.ceil(articles.length / pageSize);
+  const totalPages = useMemo(() => {
+    if (!articles) return 0;
+    return Math.ceil(articles.length / pageSize);
+  }, [articles, pageSize]);
 
+  const isRefreshing = Object.keys(pending).length > 0;
+
+  // Stable handleRefresh that doesn't depend on paged
   const handleRefresh = useCallback(() => {
-    setIsRefreshing(true);
-    const refreshPromises = paged.map(article => {
-      setPending(s => ({ ...s, [article.id]: true }));
-      return generate.mutateAsync(article).finally(() => {
+    if (refreshingRef.current || !articles) return;
+    
+    refreshingRef.current = true;
+    
+    // Get current page articles
+    const currentPaged = articles.slice(page * pageSize, (page + 1) * pageSize);
+    
+    // Set all pending at once
+    const newPending = {};
+    currentPaged.forEach(article => {
+      newPending[article.id] = true;
+    });
+    setPending(newPending);
+
+    // Generate all summaries
+    const refreshPromises = currentPaged.map(article =>
+      generate.mutateAsync(article).catch(err => {
+        console.error('Failed to generate summary:', err);
+      })
+    );
+
+    Promise.all(refreshPromises).finally(() => {
+      setPending({});
+      refreshingRef.current = false;
+    });
+  }, [articles, page, pageSize, generate]);
+
+  // Stable generate handler
+  const handleGenerateSummary = useCallback((article) => {
+    setPending(prev => ({ ...prev, [article.id]: true }));
+    generate.mutateAsync(article)
+      .catch(err => {
+        console.error('Failed to generate summary:', err);
+      })
+      .finally(() => {
         setPending(prev => {
           const updated = { ...prev };
           delete updated[article.id];
           return updated;
         });
       });
-    });
-    Promise.all(refreshPromises).finally(() => {
-      setIsRefreshing(false);
-    });
-  }, [paged, generate]);
+  }, [generate]);
 
-  // Pull-to-refresh handlers
+  // Pull-to-refresh handlers - stable dependencies
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+
+    let localPullDistance = 0;
 
     const handleTouchStart = (e) => {
       if (container.scrollTop === 0) {
@@ -61,35 +90,48 @@ export default function Screen3Feed() {
         const currentY = e.touches[0].clientY;
         const distance = Math.max(0, currentY - startYRef.current);
         if (distance > 0) {
-          setPullDistance(Math.min(distance, 100));
+          localPullDistance = Math.min(distance, 100);
+          setPullDistance(localPullDistance);
         }
       }
     };
 
     const handleTouchEnd = () => {
-      const currentPullDistance = pullDistance;
+      const shouldRefresh = localPullDistance > 50;
       setPullDistance(0);
       startYRef.current = 0;
+      localPullDistance = 0;
 
-      if (currentPullDistance > 50 && !isRefreshing) {
+      if (shouldRefresh && !refreshingRef.current) {
         handleRefresh();
       }
     };
 
-    container.addEventListener('touchstart', handleTouchStart);
-    container.addEventListener('touchmove', handleTouchMove);
-    container.addEventListener('touchend', handleTouchEnd);
+    container.addEventListener('touchstart', handleTouchStart, { passive: true });
+    container.addEventListener('touchmove', handleTouchMove, { passive: true });
+    container.addEventListener('touchend', handleTouchEnd, { passive: true });
 
     return () => {
       container.removeEventListener('touchstart', handleTouchStart);
       container.removeEventListener('touchmove', handleTouchMove);
       container.removeEventListener('touchend', handleTouchEnd);
     };
-  }, [pullDistance, isRefreshing, handleRefresh]);
+  }, [handleRefresh]);
+
+  if (!articles) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-indigo-500 to-purple-600 px-4 py-5 flex items-center justify-center">
+        <div className="flex flex-col items-center gap-5 text-white">
+          <div className="w-12 h-12 border-4 border-white/30 border-t-white rounded-full animate-spin" />
+          <p className="text-base">Loading feed...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
-      className="min-h-screen bg-linear-to-br from-indigo-500 to-purple-600 px-4 py-5 overflow-y-auto"
+      className="min-h-screen bg-gradient-to-br from-indigo-500 to-purple-600 px-4 py-5 overflow-y-auto"
       ref={containerRef}
     >
       <div className="max-w-4xl mx-auto">
@@ -117,7 +159,7 @@ export default function Screen3Feed() {
         <button
           onClick={handleRefresh}
           disabled={isRefreshing}
-          className={`w-full flex items-center justify-center gap-2 px-4 py-2.5 sm:py-3 rounded-xl text-sm font-semibold text-white shadow-lg bg-linear-to-r from-amber-400 to-amber-600 mb-6 sm:mb-8 transition ${
+          className={`w-full flex items-center justify-center gap-2 px-4 py-2.5 sm:py-3 rounded-xl text-sm font-semibold text-white shadow-lg bg-gradient-to-r from-amber-400 to-amber-600 mb-6 sm:mb-8 transition ${
             isRefreshing
               ? 'opacity-70 cursor-not-allowed'
               : 'hover:-translate-y-0.5 hover:shadow-xl'
@@ -165,25 +207,12 @@ export default function Screen3Feed() {
                       No summary available
                     </p>
                     <button
-                      onClick={() =>
-                        generate.mutate(article, {
-                          onMutate: () => {
-                            setPending(s => ({ ...s, [article.id]: true }));
-                          },
-                          onSettled: () => {
-                            setPending(prev => {
-                              const updated = { ...prev };
-                              delete updated[article.id];
-                              return updated;
-                            });
-                          }
-                        })
-                      }
+                      onClick={() => handleGenerateSummary(article)}
                       disabled={isGenerating}
                       className={`px-3 sm:px-4 py-2 rounded-lg text-xs sm:text-sm font-medium shadow-md transition ${
                         isGenerating
                           ? 'bg-indigo-300 text-white cursor-not-allowed opacity-70'
-                          : 'bg-linear-to-r from-indigo-500 to-violet-500 text-white hover:-translate-y-0.5 hover:shadow-lg'
+                          : 'bg-gradient-to-r from-indigo-500 to-violet-500 text-white hover:-translate-y-0.5 hover:shadow-lg'
                       }`}
                     >
                       {isGenerating ? 'Generating...' : '✨ Generate Summary'}
@@ -193,7 +222,7 @@ export default function Screen3Feed() {
 
                 <button
                   onClick={() => setSelected(article)}
-                  className="w-full mt-2 px-4 py-2.5 rounded-lg text-sm font-semibold text-white bg-linear-to-r from-blue-500 to-blue-700 shadow-md hover:-translate-y-0.5 hover:shadow-lg transition"
+                  className="w-full mt-2 px-4 py-2.5 rounded-lg text-sm font-semibold text-white bg-gradient-to-r from-blue-500 to-blue-700 shadow-md hover:-translate-y-0.5 hover:shadow-lg transition"
                 >
                   Read More →
                 </button>
@@ -209,7 +238,7 @@ export default function Screen3Feed() {
             className={`px-4 py-2 rounded-lg text-sm font-semibold shadow-md transition w-full sm:w-auto ${
               page === 0
                 ? 'bg-gray-100 text-gray-400 cursor-not-allowed shadow-none'
-                : 'bg-linear-to-r from-blue-500 to-blue-700 text-white hover:-translate-y-0.5 hover:shadow-lg'
+                : 'bg-gradient-to-r from-blue-500 to-blue-700 text-white hover:-translate-y-0.5 hover:shadow-lg'
             }`}
           >
             ← Previous
@@ -225,7 +254,7 @@ export default function Screen3Feed() {
             className={`px-4 py-2 rounded-lg text-sm font-semibold shadow-md transition w-full sm:w-auto ${
               (page + 1) * pageSize >= articles.length
                 ? 'bg-gray-100 text-gray-400 cursor-not-allowed shadow-none'
-                : 'bg-linear-to-r from-blue-500 to-blue-700 text-white hover:-translate-y-0.5 hover:shadow-lg'
+                : 'bg-gradient-to-r from-blue-500 to-blue-700 text-white hover:-translate-y-0.5 hover:shadow-lg'
             }`}
           >
             Next →
